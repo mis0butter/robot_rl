@@ -11,6 +11,9 @@ from torch.distributions import Normal
 
 from robot_rl.networks import MLP, EmpiricalNormalization
 
+# ====================================================================== 
+# ActorCritic class 
+# ====================================================================== 
 
 class ActorCritic(nn.Module):
     is_recurrent = False
@@ -36,38 +39,56 @@ class ActorCritic(nn.Module):
             )
         super().__init__()
 
+        # ---------------------------------- 
         # get the observation dimensions
+        # ---------------------------------- 
+        
         self.obs_groups = obs_groups
+
         self.num_actor_obs: int = 0
         for obs_group in obs_groups["policy"]:
             assert len(obs[obs_group].shape) == 2, "The ActorCritic module only supports 1D observations."
             self.num_actor_obs += obs[obs_group].shape[-1]
+
         self.num_critic_obs: int = 0
         for obs_group in obs_groups["critic"]:
             assert len(obs[obs_group].shape) == 2, "The ActorCritic module only supports 1D observations."
             self.num_critic_obs += obs[obs_group].shape[-1]
 
+        # ---------------------------------- 
         # actor
+        # ---------------------------------- 
+        
         self.actor = MLP(self.num_actor_obs, num_actions, actor_hidden_dims, activation)
+
         # actor observation normalization
         self.actor_obs_normalization = actor_obs_normalization
         if actor_obs_normalization:
             self.actor_obs_normalizer = EmpiricalNormalization(self.num_actor_obs)
         else:
             self.actor_obs_normalizer = torch.nn.Identity()
+
         print(f"Actor MLP: {self.actor}")
 
+        # ---------------------------------- 
         # critic
+        # ---------------------------------- 
+        
         self.critic = MLP(self.num_critic_obs, 1, critic_hidden_dims, activation)
+
         # critic observation normalization
         self.critic_obs_normalization = critic_obs_normalization
         if critic_obs_normalization:
             self.critic_obs_normalizer = EmpiricalNormalization(self.num_critic_obs)
         else:
             self.critic_obs_normalizer = torch.nn.Identity()
+
         print(f"Critic MLP: {self.critic}")
 
+        # ---------------------------------- 
         # Action noise
+        # ---------------------------------- 
+        
         self.noise_std_type = noise_std_type
         if self.noise_std_type == "scalar":
             self.std = nn.Parameter(init_noise_std * torch.ones(num_actions))
@@ -78,14 +99,21 @@ class ActorCritic(nn.Module):
 
         # Action distribution (populated in update_distribution)
         self.distribution = None
+
         # disable args validation for speedup
         Normal.set_default_validate_args(False)
+
+    # -------------------------------------------------------------------- 
 
     def reset(self, dones=None):
         pass
 
+    # -------------------------------------------------------------------- 
+
     def forward(self):
         raise NotImplementedError
+
+    # -------------------------------------------------------------------- 
 
     @property
     def action_mean(self):
@@ -99,9 +127,13 @@ class ActorCritic(nn.Module):
     def entropy(self):
         return self.distribution.entropy().sum(dim=-1)
 
+    # -------------------------------------------------------------------- 
+
     def update_distribution(self, obs):
+
         # compute mean
         mean = self.actor(obs)
+
         # compute standard deviation
         if self.noise_std_type == "scalar":
             std = self.std.expand_as(mean)
@@ -109,47 +141,72 @@ class ActorCritic(nn.Module):
             std = torch.exp(self.log_std).expand_as(mean)
         else:
             raise ValueError(f"Unknown standard deviation type: {self.noise_std_type}. Should be 'scalar' or 'log'")
+
         # create distribution
         self.distribution = Normal(mean, std)
 
+    # -------------------------------------------------------------------- 
+
     def act(self, obs, **kwargs):
+
         obs = self.get_actor_obs(obs)
         obs = self.actor_obs_normalizer(obs)
         self.update_distribution(obs)
         return self.distribution.sample()
 
+    # -------------------------------------------------------------------- 
+
     def act_inference(self, obs):
+
         obs = self.get_actor_obs(obs)
         obs = self.actor_obs_normalizer(obs)
         return self.actor(obs)
 
+    # -------------------------------------------------------------------- 
+
     def evaluate(self, obs, **kwargs):
+
         obs = self.get_critic_obs(obs)
         obs = self.critic_obs_normalizer(obs)
         return self.critic(obs)
 
+    # -------------------------------------------------------------------- 
+
     def get_actor_obs(self, obs):
+
         obs_list = []
         for obs_group in self.obs_groups["policy"]:
             obs_list.append(obs[obs_group])
         return torch.cat(obs_list, dim=-1)
 
+    # -------------------------------------------------------------------- 
+
     def get_critic_obs(self, obs):
+
         obs_list = []
         for obs_group in self.obs_groups["critic"]:
             obs_list.append(obs[obs_group])
         return torch.cat(obs_list, dim=-1)
 
+    # -------------------------------------------------------------------- 
+
     def get_actions_log_prob(self, actions):
+
         return self.distribution.log_prob(actions).sum(dim=-1)
 
+    # -------------------------------------------------------------------- 
+
     def update_normalization(self, obs, **kwargs):
+
         if self.actor_obs_normalization:
             actor_obs = self.get_actor_obs(obs)
             self.actor_obs_normalizer.update(actor_obs)
+            
         if self.critic_obs_normalization:
             critic_obs = self.get_critic_obs(obs)
             self.critic_obs_normalizer.update(critic_obs)
+
+    # -------------------------------------------------------------------- 
 
     def load_state_dict(self, state_dict, strict=True):
         """Load the parameters of the actor-critic model.

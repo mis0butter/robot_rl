@@ -7,21 +7,24 @@ import torch.optim as optim
 from tensordict import TensorDict
 from itertools import chain
 
-from robot_rl.modules import ActorCritic, ActorCriticEstimator, ActorCriticRecurrent, ActorCriticMHA
+from robot_rl.modules import ActorCritic, ActorCriticCategorical, ActorCriticEstimator, ActorCriticRecurrent, ActorCriticMHA
 from robot_rl.modules.rnd import RandomNetworkDistillation
 from robot_rl.storage import RolloutStorage
 from robot_rl.utils import string_to_callable
 
+# ====================================================================== 
+# PPO class!!! 
+# ====================================================================== 
 
 class PPO:
     """Proximal Policy Optimization algorithm (https://arxiv.org/abs/1707.06347)."""
 
-    policy: ActorCritic | ActorCriticRecurrent | ActorCriticMHA | ActorCriticEstimator
+    policy: ActorCritic | ActorCriticCategorical | ActorCriticRecurrent | ActorCriticMHA | ActorCriticEstimator
     """The actor critic module."""
 
     def __init__(
         self,
-        policy: ActorCritic | ActorCriticRecurrent | ActorCriticMHA | ActorCriticEstimator,
+        policy: ActorCritic | ActorCriticCategorical | ActorCriticRecurrent | ActorCriticMHA | ActorCriticEstimator,
         num_learning_epochs: int = 5,
         num_mini_batches: int = 4,
         clip_param: float = 0.2,
@@ -46,9 +49,14 @@ class PPO:
         estimation_cfg: dict | None = None,
         **kwargs,
     ):
+
+        # ---------------------------------- 
         # device-related parameters
+        # ---------------------------------- 
+        
         self.device = device
         self.is_multi_gpu = multi_gpu_cfg is not None
+        
         # Multi-GPU parameters
         if multi_gpu_cfg is not None:
             self.gpu_global_rank = multi_gpu_cfg["global_rank"]
@@ -57,52 +65,76 @@ class PPO:
             self.gpu_global_rank = 0
             self.gpu_world_size = 1
 
+        # ---------------------------------- 
         # RND components
+        # ---------------------------------- 
+        
         if rnd_cfg is not None:
+
             # Extract parameters used in ppo
             rnd_lr = rnd_cfg.pop("learning_rate", 1e-3)
+
             # Create RND module
             self.rnd = RandomNetworkDistillation(device=self.device, **rnd_cfg)
+
             # Create RND optimizer
             params = self.rnd.predictor.parameters()
             self.rnd_optimizer = optim.Adam(params, lr=rnd_lr)
+
         else:
             self.rnd = None
             self.rnd_optimizer = None
 
+        # ---------------------------------- 
         # Symmetry components
+        # ---------------------------------- 
+        
         if symmetry_cfg is not None:
+
             # Check if symmetry is enabled
             use_symmetry = symmetry_cfg["use_data_augmentation"] or symmetry_cfg["use_mirror_loss"]
+
             # Print that we are not using symmetry
             if not use_symmetry:
                 print("Symmetry not used for learning. We will use it for logging instead.")
+
             # If function is a string then resolve it to a function
             if isinstance(symmetry_cfg["data_augmentation_func"], str):
                 symmetry_cfg["data_augmentation_func"] = string_to_callable(symmetry_cfg["data_augmentation_func"])
+
             # Check valid configuration
             if symmetry_cfg["use_data_augmentation"] and not callable(symmetry_cfg["data_augmentation_func"]):
                 raise ValueError(
                     "Data augmentation enabled but the function is not callable:"
                     f" {symmetry_cfg['data_augmentation_func']}"
                 )
+
             # Store symmetry configuration
             self.symmetry = symmetry_cfg
+
         else:
             self.symmetry = None
 
+        # ---------------------------------- 
         # Estimation components
+        # ---------------------------------- 
+        
         self.estimation: dict | None = estimation_cfg
         if estimation_cfg is not None:
             self.estimate_loss_coef = estimation_cfg["estimate_loss_coef"]
             self.estimate_loss_ramp = max(estimation_cfg["estimate_loss_ramp"], 1)
             self.counter = 0
 
+        # ---------------------------------- 
         # PPO components
+        # ---------------------------------- 
+        
         self.policy = policy
         self.policy.to(self.device)
+        
         # Create optimizer
         self.optimizer = optim.Adam(self.policy.parameters(), lr=learning_rate)
+        
         # Create rollout storage
         self.storage: RolloutStorage = None  # type: ignore
         self.transition = RolloutStorage.Transition()
@@ -122,6 +154,8 @@ class PPO:
         self.learning_rate = learning_rate
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
 
+    # -------------------------------------------------------------------- 
+    
     def init_storage(
         self,
         training_type: Literal["rl", "distillation"],
@@ -130,7 +164,9 @@ class PPO:
         obs: TensorDict,
         actions_shape: tuple[int, ...] | list[int],
         use_last_obs,
+        actions_buffer_shape: tuple[int, ...] | list[int] | None = None,
     ) -> None:
+
         # create rollout storage
         self.storage = RolloutStorage(
             training_type,
@@ -140,29 +176,42 @@ class PPO:
             actions_shape,
             self.device,
             use_last_obs,
+            actions_buffer_shape=actions_buffer_shape,
         )
+
+    # --------------------------------------------------------------------
 
     def test_mode(self):
         self.policy.test()
 
+    # --------------------------------------------------------------------
+
     def train_mode(self):
         self.policy.train()
 
+    # --------------------------------------------------------------------
+
     def act(self, obs: TensorDict, last_obs: TensorDict | None = None):
+
         if self.policy.is_recurrent:
             self.transition.hidden_states = self.policy.get_hidden_states()
+
         # compute the actions and values
         self.transition.actions = self.policy.act(obs).detach()
         self.transition.values = self.policy.evaluate(obs).detach()
         self.transition.actions_log_prob = self.policy.get_actions_log_prob(self.transition.actions).detach()
         self.transition.action_mean = self.policy.action_mean.detach()
         self.transition.action_sigma = self.policy.action_std.detach()
+
         # need to record obs and last_obs before env.step()
         self.transition.observations = obs
         self.transition.last_observations = last_obs
         return self.transition.actions
 
+    # --------------------------------------------------------------------
+
     def process_env_step(self, obs, rewards, dones, extras, last_obs: TensorDict | None = None):
+
         # update the normalizers
         self.policy.update_normalization(obs, last_obs=last_obs)
         if self.rnd:
@@ -191,7 +240,10 @@ class PPO:
         self.transition.clear()
         self.policy.reset(dones)
 
+    # --------------------------------------------------------------------
+
     def compute_returns(self, obs):
+
         # compute value for the last step
         last_values = self.policy.evaluate(obs).detach()
         self.storage.compute_returns(
@@ -203,22 +255,37 @@ class PPO:
     #     gradient_penalty_loss = torch.sum(torch.square(grad_log_prob), dim=-1).mean()
     #     return gradient_penalty_loss
 
+    # --------------------------------------------------------------------
+
     def update(self):  # noqa: C901
+        
         mean_value_loss = 0
         mean_surrogate_loss = 0
         mean_entropy = 0
         # mean_gradient_loss = 0
+
+        # ---------------------------------- 
         # -- RND loss
+        # ---------------------------------- 
+        
         if self.rnd:
             mean_rnd_loss = 0
         else:
             mean_rnd_loss = None
+        
+        # ---------------------------------- 
         # -- Symmetry loss
+        # ---------------------------------- 
+        
         if self.symmetry:
             mean_symmetry_loss = 0
         else:
             mean_symmetry_loss = None
+
+        # ---------------------------------- 
         # -- Estimation loss
+        # ---------------------------------- 
+        
         if self.estimation:
             mean_estimation_loss = 0
             mean_estimation_errors = torch.zeros(self.policy.num_estimates, requires_grad=False, device=self.device)
@@ -226,13 +293,19 @@ class PPO:
         else:
             mean_estimation_loss = None
 
+        # ---------------------------------- 
         # generator for mini batches
+        # ---------------------------------- 
+        
         if self.policy.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         else:
             generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
 
+        # ---------------------------------- 
         # iterate over batches
+        # ---------------------------------- 
+        
         for (
             obs_batch,
             actions_batch,
@@ -246,6 +319,7 @@ class PPO:
             masks_batch,
             last_obs_batch,
         ) in generator:
+
             # obs_batch = obs_batch.clone().requires_grad_()
 
             # number of augmentations per sample
@@ -260,34 +334,47 @@ class PPO:
                 with torch.no_grad():
                     advantages_batch = (advantages_batch - advantages_batch.mean()) / (advantages_batch.std() + 1e-8)
 
+            # ---------------------------------- 
             # Perform symmetric augmentation
+            # ---------------------------------- 
+            
             if self.symmetry and self.symmetry["use_data_augmentation"]:
+
                 # augmentation using symmetry
                 data_augmentation_func = self.symmetry["data_augmentation_func"]
+
                 # returned shape: [batch_size * num_aug, ...]
                 obs_batch, actions_batch = data_augmentation_func(
                     obs=obs_batch,
                     actions=actions_batch,
                     env=self.symmetry["_env"],
                 )
+
                 # compute number of augmentations per sample
                 # we assume policy group is always there and needs augmentation
                 num_aug = int(obs_batch.batch_size[0] / original_batch_size)
+
                 # repeat the rest of the batch
                 # -- actor
                 old_actions_log_prob_batch = old_actions_log_prob_batch.repeat(num_aug, 1)
+
                 # -- critic
                 target_values_batch = target_values_batch.repeat(num_aug, 1)
                 advantages_batch = advantages_batch.repeat(num_aug, 1)
                 returns_batch = returns_batch.repeat(num_aug, 1)
 
+            # ---------------------------------- 
             # Recompute actions log prob and entropy for current batch of transitions
+            # ---------------------------------- 
             # Note: we need to do this because we updated the policy with the new parameters
+
             # -- actor
             self.policy.act(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
             actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
+
             # -- critic
             value_batch = self.policy.evaluate(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[1])
+
             # -- entropy
             # we only keep the entropy of the first augmentation (the original one)
             mu_batch = self.policy.action_mean[:original_batch_size]
@@ -306,9 +393,13 @@ class PPO:
             """
             # gradient_penalty_coef = gradient_stage * (self.gradient_penalty_coef_schedule[1] - self.gradient_penalty_coef_schedule[0]) + self.gradient_penalty_coef_schedule[0]
 
+            # ---------------------------------- 
             # KL
+            # ---------------------------------- 
+            
             if self.desired_kl is not None and self.schedule == "adaptive":
                 with torch.inference_mode():
+
                     kl = torch.sum(
                         torch.log(sigma_batch / old_sigma_batch + 1.0e-5)
                         + (torch.square(old_sigma_batch) + torch.square(old_mu_batch - mu_batch))
@@ -316,6 +407,7 @@ class PPO:
                         - 0.5,
                         axis=-1,
                     )
+
                     kl_mean = torch.mean(kl)
 
                     # Reduce the KL divergence across all GPUs
@@ -343,7 +435,10 @@ class PPO:
                     for param_group in self.optimizer.param_groups:
                         param_group["lr"] = self.learning_rate
 
+            # ---------------------------------- 
             # Surrogate loss
+            # ---------------------------------- 
+            
             ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
             surrogate = -torch.squeeze(advantages_batch) * ratio
             surrogate_clipped = -torch.squeeze(advantages_batch) * torch.clamp(
@@ -351,7 +446,10 @@ class PPO:
             )
             surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
 
+            # ---------------------------------- 
             # Value function loss
+            # ---------------------------------- 
+            
             if self.use_clipped_value_loss:
                 value_clipped = target_values_batch + (value_batch - target_values_batch).clamp(
                     -self.clip_param, self.clip_param
@@ -365,7 +463,10 @@ class PPO:
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
             # + self.gradient_penalty_coef * gradient_loss
 
+            # ---------------------------------- 
             # Estimation Loss
+            # ---------------------------------- 
+            
             if self.estimation:
                 estimates_batch = self.policy.estimate(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
                 estimate_diff = self.policy.get_estimator_obs(obs_batch, last_obs=last_obs_batch) - estimates_batch
@@ -376,8 +477,12 @@ class PPO:
 
                 loss += est_coef * estimate_loss
 
+            # ---------------------------------- 
             # Symmetry loss
+            # ---------------------------------- 
+            
             if self.symmetry:
+
                 # obtain the symmetric actions
                 # if we did augmentation before then we don't need to augment again
                 if not self.symmetry["use_data_augmentation"]:
@@ -409,22 +514,31 @@ class PPO:
                 else:
                     symmetry_loss = symmetry_loss.detach()
 
+            # ---------------------------------- 
             # Random Network Distillation loss
+            # ---------------------------------- 
             # TODO: Move this processing to inside RND module.
+            
             if self.rnd:
+            
                 # extract the rnd_state
                 # TODO: Check if we still need torch no grad. It is just an affine transformation.
                 with torch.no_grad():
                     rnd_state_batch = self.rnd.get_rnd_state(obs_batch[:original_batch_size])
                     rnd_state_batch = self.rnd.state_normalizer(rnd_state_batch)
+            
                 # predict the embedding and the target
                 predicted_embedding = self.rnd.predictor(rnd_state_batch)
                 target_embedding = self.rnd.target(rnd_state_batch).detach()
+            
                 # compute the loss as the mean squared error
                 mseloss = torch.nn.MSELoss()
                 rnd_loss = mseloss(predicted_embedding, target_embedding)
 
+            # ---------------------------------- 
             # Compute the gradients
+            # ---------------------------------- 
+            
             # -- For PPO
             self.optimizer.zero_grad()
             loss.backward()
@@ -445,20 +559,30 @@ class PPO:
             if self.rnd_optimizer:
                 self.rnd_optimizer.step()
 
+            # ---------------------------------- 
             # Store the losses
+            # ---------------------------------- 
+            
             mean_value_loss += value_loss.item()
             mean_surrogate_loss += surrogate_loss.item()
             mean_entropy += entropy_batch.mean().item()
+            
             # -- RND loss
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
+            
             # -- Symmetry loss
             if mean_symmetry_loss is not None:
                 mean_symmetry_loss += symmetry_loss.item()
+            
             # mean_gradient_loss += gradient_loss.item()
             if mean_estimation_loss is not None:
                 mean_estimation_loss += estimate_loss.item()
                 mean_estimation_errors += estimate_errors.clone()
+
+        # ---------------------------------- 
+        # End iteration over batches 
+        # ---------------------------------- 
 
         # -- For PPO
         num_updates = self.num_learning_epochs * self.num_mini_batches
@@ -466,16 +590,20 @@ class PPO:
         mean_surrogate_loss /= num_updates
         mean_entropy /= num_updates
         # mean_gradient_loss /= num_updates
+
         # -- For RND
         if mean_rnd_loss is not None:
             mean_rnd_loss /= num_updates
+        
         # -- For Symmetry
         if mean_symmetry_loss is not None:
             mean_symmetry_loss /= num_updates
+        
         # -- For Estimation
         if mean_estimation_loss is not None:
             mean_estimation_loss /= num_updates
             mean_estimation_errors /= num_updates
+        
         # -- Clear the storage
         self.storage.clear()
         # self.counter += 1
@@ -500,9 +628,9 @@ class PPO:
 
         return loss_dict, error_dict
 
-    """
-    Helper functions
-    """
+    # --------------------------------------------------------------------
+    # Helper functions
+    # --------------------------------------------------------------------
 
     def broadcast_parameters(self):
         """Broadcast model parameters to all GPUs."""
@@ -516,6 +644,8 @@ class PPO:
         self.policy.load_state_dict(model_params[0])
         if self.rnd:
             self.rnd.predictor.load_state_dict(model_params[1])
+
+    # --------------------------------------------------------------------
 
     def reduce_parameters(self):
         """Collect gradients from all GPUs and average them.

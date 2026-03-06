@@ -17,6 +17,20 @@ class RobotRlActorCriticCfg(RslRlPpoActorCriticCfg):
     estimator_index: int = -1
     oracle: bool = False
 
+
+@configclass
+class ActorCriticCategoricalCfg(RslRlPpoActorCriticCfg):
+    """Configuration for ActorCriticCategorical (discrete action spaces).
+    
+    Use this for hierarchical RL where the meta-controller selects between
+    discrete sub-policies (e.g., action=0 for thrust, action=1 for reorient).
+    """
+
+    class_name: str = "ActorCriticCategorical"
+    """The policy class name."""
+
+    # Note: init_noise_std is inherited but not used for categorical distributions
+
 @configclass
 class ActorCriticMHACfg(RslRlPpoActorCriticCfg):
     class_name: str = "ActorCriticMHA"

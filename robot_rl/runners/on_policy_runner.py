@@ -15,6 +15,7 @@ from robot_rl.algorithms import PPO
 from robot_rl.env import VecEnv
 from robot_rl.modules import (
     ActorCritic,
+    ActorCriticCategorical, 
     ActorCriticRecurrent,
     ActorCriticEstimator,
     ActorCriticMHA,
@@ -455,7 +456,7 @@ class OnPolicyRunner:
 
         # initialize the actor-critic
         actor_critic_class = eval(self.policy_cfg.pop("class_name"))
-        actor_critic: ActorCritic | ActorCriticRecurrent | ActorCriticMHA | ActorCriticEstimator = actor_critic_class(
+        actor_critic: ActorCritic | ActorCriticRecurrent | ActorCriticMHA | ActorCriticEstimator | ActorCriticCategorical = actor_critic_class(
             obs, self.cfg["obs_groups"], self.env.num_actions, **self.policy_cfg
         ).to(self.device)
 
@@ -464,6 +465,10 @@ class OnPolicyRunner:
         alg: PPO = alg_class(actor_critic, device=self.device, **self.alg_cfg, multi_gpu_cfg=self.multi_gpu_cfg)
 
         # initialize the storage
+        actions_buffer_shape = None
+        if isinstance(actor_critic, ActorCriticCategorical):
+            actions_buffer_shape = [1]
+
         alg.init_storage(
             "rl",
             self.env.num_envs,
@@ -471,6 +476,7 @@ class OnPolicyRunner:
             obs,
             [self.env.num_actions],
             self.use_last_obs,
+            actions_buffer_shape=actions_buffer_shape,
         )
 
         return alg

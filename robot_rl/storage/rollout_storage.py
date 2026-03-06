@@ -39,6 +39,7 @@ class RolloutStorage:
         actions_shape: tuple[int, ...] | list[int],
         device: str = "cpu",
         use_last_obs: bool = False,
+        actions_buffer_shape: tuple[int, ...] | list[int] | None = None,
     ):
         # store inputs
         self.training_type = training_type
@@ -54,7 +55,8 @@ class RolloutStorage:
             device=self.device,
         )
         self.rewards = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
-        self.actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
+        effective_actions_shape = actions_buffer_shape if actions_buffer_shape is not None else actions_shape
+        self.actions = torch.zeros(num_transitions_per_env, num_envs, *effective_actions_shape, device=self.device)
         self.dones = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device).byte()
 
         # for distillation
